@@ -13,12 +13,13 @@ import torch.nn.functional as F
 from einops import rearrange
 
 import comfy.model_management
+import comfy.model_prefetch
 import comfy.patcher_extension
 import comfy.ldm.common_dit
 import comfy.utils
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope
-from comfy.ldm.modules.attention import optimized_attention_masked
+from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
 
 
 class RMSNorm(nn.Module):
@@ -63,6 +64,7 @@ class Attention(nn.Module):
     def __init__(self, dim: int, heads: int, kvheads: Optional[int] = None, bias: bool = False,
                  device=None, dtype=None, operations=None):
         super().__init__()
+        self.comfy_attention = ComfyAttention()
         self.heads = heads
         self.kvheads = kvheads if kvheads is not None else heads
         self.headdim = dim // self.heads
@@ -94,8 +96,9 @@ class Attention(nn.Module):
             rep = self.heads // self.kvheads
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
+        q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         out = optimized_attention_masked(q, k, v, self.heads, mask=mask, skip_reshape=True,
-                                         transformer_options=transformer_options)
+                                         preferred_attention=self.comfy_attention, transformer_options=transformer_options)
 
         if "block_index" in transformer_options and "attn1_output_patch" in transformer_patches:
             for p in transformer_patches["attn1_output_patch"]:
@@ -236,6 +239,7 @@ class SingleStreamDiT(nn.Module):
                  device=None, dtype=None, operations=None, **kwargs):
         super().__init__()
         self.dtype = dtype
+        self.diffusion_graphs = comfy.model_prefetch.diffusion_graphs_enabled()
         self.patch = patch
         self.channels = channels
         self.tdim = tdim
@@ -274,11 +278,12 @@ class SingleStreamDiT(nn.Module):
         )
 
     def forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
-        return comfy.patcher_extension.WrapperExecutor.new_class_executor(
-            self._forward,
-            self,
-            comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options),
-        ).execute(x, timesteps, context, attention_mask, ref_latents, transformer_options, **kwargs)
+        with comfy.model_prefetch.malloc_graph_scope(x.device):
+            return comfy.patcher_extension.WrapperExecutor.new_class_executor(
+                self._forward,
+                self,
+                comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options),
+            ).execute(x, timesteps, context, attention_mask, ref_latents, transformer_options, **kwargs)
 
     def process_img(self, x, index=0):
         patch = self.patch
@@ -365,18 +370,29 @@ class SingleStreamDiT(nn.Module):
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "single"
         transformer_options["img_slice"] = [txtlen, combined.shape[1]]
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), x.device, transformer_options)
+        enable_graph = self.diffusion_graphs and not patches and "optimized_attention_override" not in transformer_options
         for i, block in enumerate(self.blocks):
             transformer_options["block_index"] = i
-            combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+            def core():
+                output = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+                combined.copy_(output)
 
-        final = self.last(combined, t)
-        del combined
-        out = final[:, txtlen:txtlen + img_tokens, :]
-        out = rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)",
-                        h=h_, w=w_, ph=patch, pw=patch, c=self.channels)
-        out = out[:, :, :h_orig, :w_orig]  # crop padding back off
-        if temporal:
-            out = out.reshape(b5, t5, self.channels, h_orig, w_orig).movedim(1, 2)
+            comfy.model_prefetch.prefetch_queue_pop(
+                prefetch_queue, x.device, block, combined.dtype, core=core, enable_graph=enable_graph,
+                malloc_scope="block",
+            )
+
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
+
+        with comfy.model_prefetch.pause_malloc_graph():
+            final = self.last(combined, t)
+            out = final[:, txtlen:txtlen + img_tokens, :]
+            out = rearrange(out, "b (h w) (c ph pw) -> b c (h ph) (w pw)",
+                            h=h_, w=w_, ph=patch, pw=patch, c=self.channels)
+            out = out[:, :, :h_orig, :w_orig]
+            if temporal:
+                out = out.reshape(b5, t5, self.channels, h_orig, w_orig).movedim(1, 2)
         return out
 
     def _unpack_context(self, context):
